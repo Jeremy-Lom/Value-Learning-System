@@ -77,6 +77,11 @@ tr:last-child td{border-bottom:none}
 /* Formulario PNC (etiqueta N4-CC-072) */
 .pnc-head{background:#3d1a1a;border:1px solid #5a2a2a;color:#f09595;border-radius:8px;padding:8px 12px;font-size:12px;font-weight:700;margin-top:10px}
 .pnc-sec{font-size:11px;font-weight:700;color:#f09595;text-transform:uppercase;letter-spacing:.07em;margin:16px 0 10px;padding-bottom:6px;border-bottom:1px solid #4a2a2a}
+.mail-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.btn-mail{background:#243347;color:#85b7eb;border:1px solid #2a3f5a;padding:6px 12px;border-radius:6px;cursor:pointer;font-size:12px;font-family:Segoe UI,sans-serif}
+.btn-mail:hover{background:#2e4060}
+.mail-estado{font-size:11px;color:#97c459}
+.mail-aviso{font-size:11px;color:#8aa0b8;margin-top:6px}
 </style>
 </head>
 <body>
@@ -354,6 +359,8 @@ tr:last-child td{border-bottom:none}
 </div>
 </div>
 
+<datalist id="dirNombres"></datalist>
+
 <!-- Firebase (compat SDK) -->
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
@@ -373,7 +380,18 @@ firebase.initializeApp(firebaseConfig);
 const db      = firebase.firestore();
 const auth    = firebase.auth();
 
+// ── Envío de correos a responsables ─────────────────────────
+// Pega aquí la URL de tu Google Apps Script (termina en /exec) para que los correos
+// se envíen automáticamente. Si se deja vacío, los botones ✉ abren tu programa de
+// correo con el mensaje ya escrito.
+const EMAIL_WEBHOOK_URL = '';
+// Opcional: personas fijas para autocompletar el correo al escribir el nombre.
+const DIRECTORIO_BASE = [
+  // { nombre: 'Nombre Apellido', correo: 'usuario@empresa.com' },
+];
+
 const TURNO_H = 9; // horas por turno
+let notifTemp = {};   // avisos ya enviados desde el formulario nuevo (antes de guardar)
 let registros = [];
 let usuarioActivo = '';
 let usuarioUid = null;
@@ -468,6 +486,7 @@ function iniciarEscuchaRegistros(){
       actualizarKPIs();
       actualizarCharts();
       actualizarFolio();
+      actualizarDatalist();
     }, err=>{
       console.error(err);
       setConn('err', 'Error leyendo registros (revisa reglas de Firestore).');
@@ -521,7 +540,8 @@ const PNC_CAMPOS = [
   'personalRetrabajo','personalMOD','personalMOI','personalMOA',
   'tiempoRetrabajo','tiempoMOD','tiempoMOI','tiempoMOA',
   'componenteRetrabajar','materialUsar','costoMateriales','descripcionRetrabajo',
-  'inspeccionadoPor','cantidadAceptada','cantidadRechazada','inspComentarios'
+  'inspeccionadoPor','cantidadAceptada','cantidadRechazada','inspComentarios',
+  'supervisorResp','supervisorCorreo','dispResponsableCorreo','retrabajoResp','retrabajoRespCorreo','inspeccionadoPorCorreo'
 ];
 const PNC_NUM = [
   'cantidad','personalMOD','personalMOI','personalMOA',
@@ -529,15 +549,191 @@ const PNC_NUM = [
   'costoMateriales','cantidadAceptada','cantidadRechazada'
 ];
 
+
+// ── Secciones del PNC y sus responsables ────────────────────
+// Cada sección tiene su responsable (nombre + correo) y recibe solo los datos de su sección.
+const PNC_SECCIONES = [
+  { id:'rechazo', titulo:'Rechazo', rol:'Supervisor responsable', nombre:'supervisorResp', correo:'supervisorCorreo',
+    campos:[['Fecha','fecha'],['Hora','hora'],['Cantidad','cantidad'],['Área de detección','areaDeteccion'],['Modelo','modelo'],
+            ['Máquina','maquina'],['Módulo','modulo'],['No. de parte','noParte'],['Código','codigo'],
+            ['Rechazado por','rechazadoPor'],['No. factura','noFactura'],['Proceso resp.','procesoResp'],['Operador resp.','operadorResp']] },
+  { id:'disposicion', titulo:'Disposición del material o producto', rol:'Responsable de la disposición', nombre:'dispResponsable', correo:'dispResponsableCorreo',
+    campos:[['Fecha','dispFecha'],['Hora','dispHora'],['Disposición','disposicion'],['Folio de desviación','folioDesviacion'],
+            ['Firma de gerente','firmaGerente'],['Comentarios','dispComentarios']] },
+  { id:'retrabajo', titulo:'Retrabajo (qué se hizo)', rol:'Responsable del retrabajo', nombre:'retrabajoResp', correo:'retrabajoRespCorreo',
+    campos:[['Personal involucrado','personalRetrabajo'],['MOD (personas)','personalMOD'],['MOI (personas)','personalMOI'],['MOA (personas)','personalMOA'],
+            ['Tiempo de retrabajo (h)','tiempoRetrabajo'],['MOD (horas)','tiempoMOD'],['MOI (horas)','tiempoMOI'],['MOA (horas)','tiempoMOA'],
+            ['Componente a retrabajar','componenteRetrabajar'],['Material / componentes a usar','materialUsar'],
+            ['Costo de componentes y materiales','costoMateriales'],['Descripción del retrabajo','descripcionRetrabajo']] },
+  { id:'inspeccion', titulo:'Inspección de retrabajo', rol:'Inspector', nombre:'inspeccionadoPor', correo:'inspeccionadoPorCorreo',
+    campos:[['Cantidad aceptada','cantidadAceptada'],['Cantidad rechazada','cantidadRechazada'],['Comentarios','inspComentarios']] }
+];
+
+function correoValido(c){ return /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(String(c||'').trim()); }
+
+// Devuelve un texto de error si algún correo escrito no es válido
+function validarCorreosPNC(pnc){
+  for(const sec of PNC_SECCIONES){
+    const c = String(pnc[sec.correo]||'').trim();
+    if(c && !correoValido(c)) return `El correo del ${sec.rol.toLowerCase()} no es válido: ${c}`;
+  }
+  return null;
+}
+
+// Arma el correo de UNA sección: datos generales del PNC + solo los datos de esa sección
+function construirCorreo(sec, d){
+  const pnc = d.pnc;
+  const lineas = [];
+  sec.campos.forEach(([etiqueta, id])=>{
+    let v = pnc[id];
+    if(Array.isArray(v)) v = v.join(', ');
+    if(v!==null && v!==undefined && String(v).trim()!=='') lineas.push(`${etiqueta}: ${v}`);
+  });
+  const cuerpo = [
+    `Hola ${pnc[sec.nombre]},`,
+    '',
+    `Se te asignó como ${sec.rol.toLowerCase()} en un producto no conforme (PNC).`,
+    '',
+    `Folio: ${d.folio}`,
+    `Proyecto: ${d.proyecto || '—'}`,
+    `Descripción del defecto: ${d.descripcion || '—'}`,
+    `Registrado por: ${d.registrador}`,
+    '',
+    `── ${sec.titulo} ──`,
+    ...(lineas.length ? lineas : ['(todavía sin datos capturados en esta sección)']),
+    '',
+    `Consulta el registro en: ${location.origin}${location.pathname}`,
+    '',
+    'Mensaje automático del sistema de Lecciones Aprendidas.'
+  ].join('\n');
+  return { to: String(pnc[sec.correo]).trim(), subject: `[${d.folio}] PNC — ${sec.rol}: ${sec.titulo}`, body: cuerpo };
+}
+
+// Decide a quién falta avisar: solo secciones con nombre + correo válido que no se hayan notificado a ese mismo correo
+function planificarEnvios(d, previos){
+  const lista = [];
+  PNC_SECCIONES.forEach(sec=>{
+    const nombre = String(d.pnc[sec.nombre]||'').trim();
+    const correo = String(d.pnc[sec.correo]||'').trim();
+    if(!nombre || !correoValido(correo)) return;
+    const previo = previos && previos[sec.id];
+    if(previo && previo.a === correo) return;
+    lista.push({ sec, msg: construirCorreo(sec, d) });
+  });
+  return lista;
+}
+
+async function despacharCorreo(m){
+  if(EMAIL_WEBHOOK_URL){
+    // Se envía a tu Google Apps Script, que manda el correo desde tu cuenta.
+    await fetch(EMAIL_WEBHOOK_URL, {
+      method:'POST', mode:'no-cors',
+      headers:{ 'Content-Type':'text/plain;charset=utf-8' },
+      body: JSON.stringify(m)
+    });
+    return 'webhook';
+  }
+  abrirMailto(`mailto:${encodeURIComponent(m.to).replace(/%40/g,'@')}?subject=${encodeURIComponent(m.subject)}&body=${encodeURIComponent(m.body)}`);
+  return 'mailto';
+}
+function abrirMailto(url){ window.location.href = url; }
+
+// ── Directorio: autocompleta el correo al escribir un nombre ya usado ──
+function directorio(){
+  const mapa = new Map();
+  DIRECTORIO_BASE.forEach(x=>{
+    if(x.nombre && x.correo) mapa.set(x.nombre.trim().toLowerCase(), { nombre:x.nombre.trim(), correo:x.correo.trim() });
+  });
+  registros.forEach(r=>{
+    if(!r.pnc) return;
+    PNC_SECCIONES.forEach(sec=>{
+      const n = String(r.pnc[sec.nombre]||'').trim(), c = String(r.pnc[sec.correo]||'').trim();
+      if(n && correoValido(c) && !mapa.has(n.toLowerCase())) mapa.set(n.toLowerCase(), { nombre:n, correo:c });
+    });
+  });
+  return Array.from(mapa.values()).sort((a,b)=>a.nombre.localeCompare(b.nombre));
+}
+function actualizarDatalist(){
+  document.getElementById('dirNombres').innerHTML =
+    directorio().map(x=>`<option value="${esc(x.nombre)}">${esc(x.correo)}</option>`).join('');
+}
+function autoCorreo(p, nombreId, correoId){
+  const n = val(`${p}_${nombreId}`).toLowerCase();
+  if(!n) return;
+  const hit = directorio().find(x=>x.nombre.toLowerCase()===n);
+  if(hit) document.getElementById(`${p}_${correoId}`).value = hit.correo;
+}
+
+// ── Estado "notificado" visible junto a cada sección ──
+function pintarEstadoNotif(p, secId, info){
+  const el = document.getElementById(`${p}_ns_${secId}`);
+  if(!el) return;
+  el.textContent = info ? `✓ Notificado a ${info.a} · ${new Date(info.fecha).toLocaleString('es-MX')}` : '';
+}
+function pintarTodosNotif(p, notif){
+  PNC_SECCIONES.forEach(sec=>pintarEstadoNotif(p, sec.id, (notif||{})[sec.id]));
+}
+
+// Datos actuales del formulario PNC (p = 'p' nuevo registro, 'mp' ventana de edición)
+function datosForm(p){
+  const numero = val(`${p}_numeroProyecto`), nombre = val(`${p}_nombreProyecto`);
+  const registrador = p==='p'
+    ? (usuarioActivo || '—')
+    : ((registros.find(x=>x.id===editId)||{}).registrador || '—');
+  return {
+    folio: p==='p' ? document.getElementById('folio').value : val('m-folio'),
+    proyecto: numero + (nombre ? ' - ' + nombre : ''),
+    descripcion: document.getElementById(`${p}_descripcion`).value.trim(),
+    registrador,
+    pnc: leerPNC(p)
+  };
+}
+
+// Botón "Enviar sección al responsable"
+async function enviarSeccion(p, secId){
+  const sec = PNC_SECCIONES.find(x=>x.id===secId);
+  const d = datosForm(p);
+  const nombre = String(d.pnc[sec.nombre]||'').trim();
+  const correo = String(d.pnc[sec.correo]||'').trim();
+  if(!nombre){ alert(`Escribe el nombre del ${sec.rol.toLowerCase()}.`); return; }
+  if(!correoValido(correo)){ alert(`Escribe un correo válido para ${nombre}.`); return; }
+  try{
+    const modo = await despacharCorreo(construirCorreo(sec, d));
+    if(modo === 'webhook'){
+      const info = { fecha: new Date().toISOString(), a: correo };
+      if(p === 'mp' && editId){
+        await db.collection('registros').doc(editId).update({ [`pnc.notif.${secId}`]: info });
+      } else {
+        notifTemp[secId] = info;
+      }
+      pintarEstadoNotif(p, secId, info);
+      alert(`Se solicitó el envío del correo a ${correo}.`);
+    }
+  }catch(e){
+    console.error(e);
+    alert('No se pudo enviar el correo: ' + e.message);
+  }
+}
+
 // p = prefijo de ids ('p' = formulario principal, 'mp' = ventana de edición)
 function pncFormHTML(p){
   const I = (id,label,type,attrs,cls)=>
     `<div class="fg ${cls||''}"><label>${label}</label><input type="${type||'text'}" id="${p}_${id}" ${attrs||''}></div>`;
   const T = (id,label,rows)=>
     `<div class="fg span2"><label>${label}</label><textarea id="${p}_${id}" rows="${rows||2}"></textarea></div>`;
+  // nombre del responsable (autocompleta su correo) y correo
+  const NM = (id,label,correoId,cls)=>
+    I(id,label,'text',`list="dirNombres" oninput="autoCorreo('${p}','${id}','${correoId}')"`,cls);
+  const CO = (id,label,cls)=> I(id,label,'email','placeholder="correo@empresa.com"',cls);
+  // botón + estado para enviar la sección a su responsable
+  const MR = (secId,cls)=>
+    `<div class="mail-row ${cls||''}" style="align-self:end"><button type="button" class="btn-mail" onclick="enviarSeccion('${p}','${secId}')">&#9993; Enviar sección al responsable</button><span class="mail-estado" id="${p}_ns_${secId}"></span></div>`;
+  const aviso = EMAIL_WEBHOOK_URL ? '' :
+    `<div class="mail-aviso">&#8505; El envío automático de correos aún no está configurado: el botón &#9993; abrirá tu programa de correo con el mensaje listo para enviar.</div>`;
   const N1 = 'min="0" step="1"', N5 = 'min="0" step="0.5"';
   return `
 <div class="pnc-head">&#9888; Etiqueta de producto no conforme &nbsp;·&nbsp; N4-CC-072 Rev. K</div>
+${aviso}
 
 <div class="pnc-sec">Rechazo</div>
 <div class="form-grid3">
@@ -551,12 +747,17 @@ ${I('noParte','No. de parte')}${I('codigo','Código')}
 ${T('descripcion','Descripción del defecto',3)}
 ${I('rechazadoPor','Rechazado por')}${I('noFactura','No. factura')}
 ${I('procesoResp','Proceso resp.')}${I('operadorResp','Operador resp.')}
+${NM('supervisorResp','Supervisor responsable','supervisorCorreo')}${CO('supervisorCorreo','Correo del supervisor responsable')}
+${MR('rechazo','span2')}
 ${I('horasTM','Horas de tiempo muerto <span style="color:#5a7a9a">(turno = 9 h, excedente = tiempo extra)</span>','number','min="0" step="0.5" value="0"')}
 </div>
 
 <div class="pnc-sec">Disposición del material o producto</div>
 <div class="form-grid3">
-${I('dispFecha','Fecha','date')}${I('dispHora','Hora','time')}${I('dispResponsable','Responsable')}
+${I('dispFecha','Fecha','date')}${I('dispHora','Hora','time')}${NM('dispResponsable','Responsable','dispResponsableCorreo')}
+</div>
+<div class="form-grid" style="margin-bottom:10px">
+${CO('dispResponsableCorreo','Correo del responsable')}${MR('disposicion')}
 </div>
 <div class="fg">
 <label>Disposición</label>
@@ -579,6 +780,8 @@ ${T('dispComentarios','Comentarios',2)}
 
 <div class="pnc-sec">Retrabajo (qué se hizo)</div>
 <div class="form-grid">
+${NM('retrabajoResp','Responsable del retrabajo','retrabajoRespCorreo')}${CO('retrabajoRespCorreo','Correo del responsable del retrabajo')}
+${MR('retrabajo','span2')}
 ${I('personalRetrabajo','Personal involucrado en el retrabajo','text','','span2')}
 </div>
 <div class="form-grid3">
@@ -599,7 +802,8 @@ ${T('descripcionRetrabajo','Descripción del retrabajo',3)}
 
 <div class="pnc-sec">Inspección de retrabajo</div>
 <div class="form-grid">
-${I('inspeccionadoPor','Inspeccionado por','text','','span2')}
+${NM('inspeccionadoPor','Inspeccionado por','inspeccionadoPorCorreo')}${CO('inspeccionadoPorCorreo','Correo del inspector')}
+${MR('inspeccion','span2')}
 ${I('cantidadAceptada','Cantidad aceptada','number',N1)}${I('cantidadRechazada','Cantidad rechazada','number',N1)}
 ${T('inspComentarios','Comentarios',2)}
 </div>`;
@@ -623,9 +827,11 @@ function setPNC(p, d){
     document.getElementById(`${p}_${c}`).value = (v===null || v===undefined) ? '' : v;
   });
   setDeptos(`${p}_disp`, d.disposicion || []);
+  pintarTodosNotif(p, d.notif);
 }
 
 function limpiarPNC(p){
+  if(p === 'p') notifTemp = {};
   setPNC(p, {});
   ['numeroProyecto','nombreProyecto','descripcion'].forEach(c=>{
     document.getElementById(`${p}_${c}`).value = '';
@@ -735,7 +941,10 @@ async function guardar(){
       fase        = '';
       horas       = parseFloat(document.getElementById('p_horasTM').value) || 0;
       descripcion = document.getElementById('p_descripcion').value;
-      extra.pnc   = leerPNC('p');
+      const pncDatos  = leerPNC('p');
+      const errCorreo = validarCorreosPNC(pncDatos);
+      if(errCorreo){ alert(errCorreo); return; }
+      extra.pnc   = pncDatos;
     } else {
       numero      = val('numeroProyecto');
       const nombre = val('nombreProyecto');
@@ -751,6 +960,17 @@ async function guardar(){
 
     const folio     = getSiguienteFolio(tipo);
     const fechaHoy  = new Date().toISOString().split('T')[0];
+
+    // PNC: a cada responsable con nombre + correo se le avisa con los datos de su sección
+    let envios = [];
+    if(esPNC){
+      const d = { folio, proyecto, descripcion: descripcion.trim(), registrador: usuarioActivo, pnc: extra.pnc };
+      envios = EMAIL_WEBHOOK_URL ? planificarEnvios(d, notifTemp) : [];
+      const notif = { ...notifTemp };
+      const ahoraISO = new Date().toISOString();
+      envios.forEach(e=>{ notif[e.sec.id] = { fecha: ahoraISO, a: e.msg.to }; });
+      extra.pnc = { ...extra.pnc, notif };
+    }
 
     await db.collection('registros').add({
       folio,
@@ -774,6 +994,24 @@ async function guardar(){
       diasResolucion:   diasEntre(fechaHoy, fechaCierre)
     });
 
+    // El registro ya quedó guardado: ahora se mandan los correos
+    let resumenCorreos = '';
+    if(envios.length){
+      try{
+        await Promise.all(envios.map(e=>despacharCorreo(e.msg)));
+        resumenCorreos = '\nSe solicitó el envío de correo a: ' + envios.map(e=>`${e.msg.to} (${e.sec.rol})`).join(', ') + '.';
+      }catch(err){
+        console.error(err);
+        resumenCorreos = '\nEl registro se guardó, pero no se pudo enviar algún correo: ' + err.message;
+      }
+    } else if(esPNC && !EMAIL_WEBHOOK_URL && PNC_SECCIONES.some(sec=>extra.pnc[sec.nombre] && correoValido(extra.pnc[sec.correo]))){
+      resumenCorreos = '\nNota: el envío automático de correos no está configurado, por eso no se avisó a los responsables.';
+    }
+    if(esPNC){
+      const sinCorreo = PNC_SECCIONES.filter(sec=>extra.pnc[sec.nombre] && !correoValido(extra.pnc[sec.correo])).map(sec=>sec.rol);
+      if(sinCorreo.length) resumenCorreos += '\nSin correo (no se les avisó): ' + sinCorreo.join(', ') + '.';
+    }
+
     // limpiar formulario
     ['numeroProyecto','nombreProyecto','descripcion','accionCorrectiva'].forEach(id=>{
       document.getElementById(id).value = '';
@@ -789,7 +1027,7 @@ async function guardar(){
     document.querySelectorAll('#deptSelector input[type=checkbox]').forEach(c=>c.checked=false);
     actualizarFolio();
 
-    alert('Registro guardado correctamente.');
+    alert('Registro guardado correctamente.' + resumenCorreos);
   }catch(e){
     console.error(e);
     alert('Ocurrió un error al guardar: ' + e.message);
@@ -862,7 +1100,7 @@ async function guardarEdicion(){
   if(!nuevoFolio){ alert('El folio no puede quedar vacío.'); return; }
 
   const tipo = document.getElementById('m-tipo').value;
-  let numero, proyecto, fase, horas, descripcion, extra = {};
+  let numero, proyecto, fase, horas, descripcion, extra = {}, envios = [];
   if(tipo === 'PNC'){
     numero      = val('mp_numeroProyecto');
     const nombre = val('mp_nombreProyecto');
@@ -870,7 +1108,17 @@ async function guardarEdicion(){
     fase        = '';
     horas       = parseFloat(document.getElementById('mp_horasTM').value) || 0;
     descripcion = document.getElementById('mp_descripcion').value;
-    extra.pnc   = leerPNC('mp');
+    const pncDatos  = leerPNC('mp');
+    const errCorreo = validarCorreosPNC(pncDatos);
+    if(errCorreo){ alert(errCorreo); return; }
+    const prevNotif = (r.pnc && r.pnc.notif) || {};
+    envios = EMAIL_WEBHOOK_URL
+      ? planificarEnvios({ folio: nuevoFolio, proyecto, descripcion: descripcion.trim(), registrador: r.registrador, pnc: pncDatos }, prevNotif)
+      : [];
+    const notif = { ...prevNotif };
+    const ahoraISO = new Date().toISOString();
+    envios.forEach(e=>{ notif[e.sec.id] = { fecha: ahoraISO, a: e.msg.to }; });
+    extra.pnc = { ...pncDatos, notif };
   } else {
     numero      = val('m-numeroProyecto');
     const nombre = val('m-nombreProyecto');
@@ -902,6 +1150,15 @@ async function guardarEdicion(){
       diasResolucion:   diasEntre(r.fechaRegistro, fechaCierre)
     });
     cerrarModal();
+    if(envios.length){
+      try{
+        await Promise.all(envios.map(e=>despacharCorreo(e.msg)));
+        alert('Cambios guardados. Se solicitó el envío de correo a: ' + envios.map(e=>`${e.msg.to} (${e.sec.rol})`).join(', ') + '.');
+      }catch(err){
+        console.error(err);
+        alert('Cambios guardados, pero no se pudo enviar algún correo: ' + err.message);
+      }
+    }
   }catch(e){
     console.error(e);
     alert('Error al guardar los cambios: ' + e.message);
@@ -1044,6 +1301,7 @@ document.getElementById('formPNC').innerHTML   = pncFormHTML('p');
 document.getElementById('m-formPNC').innerHTML = pncFormHTML('mp');
 limpiarPNC('p');
 aplicarVistaTipo();
+actualizarDatalist();
 actualizarCharts();
 </script>
 </body>
